@@ -1,128 +1,134 @@
-# TP4 : Flasher le FPGA
+# TP4 : Projet de synthèse
 
-## Flasher le FPGA
+**Objectif :** Jeu vidéo type casse-brique à deux joueurs, piloté par les deux encodeurs de la carte avec sortie sur HDMI.
 
-[https://github.com/zangman/de10-nano/blob/master/docs/Flash-FPGA-from-HPS-running-Linux.md](https://github.com/zangman/de10-nano/blob/master/docs/Flash-FPGA-from-HPS-running-Linux.md)
+**Découpage :** 
+1. FPGA :
+    * Encodeurs (code fourni),
+    * Driver HDMI et config I2C (vu en 2A, code fourni),
+    * PLL à générer
+    * Gestion des "sprites" : écriture depuis le HPS, lecture depuis le FPGA avec l'aide des x/y du FPGA (à écrire!) ;
+2. Driver Linux :
+    * Interruption frame,
+    * Accès au sprites ;
+3. Code user :
+    * Logique du jeu : déplacement de la balle, collisions,
+    * Attendre les nouvelles frames avec un `read()` débloqué par interruption ;
 
-1. Dans le logiciel Quartus, créez un projet avec le FPGA `5CSEBA6U23I7`
-2. Exemple code vhdl :
+## Étape 1 : Lecture des encodeurs
 
-```vhdl
-library ieee;
-use ieee.std_logic_1164.all;
+* Un periphérique avalon-MM permet de lire le delta d'un encodeur,
+    * Se remet à zéro à chaque mesure ;
+* 2 instances dans le SOC pour 2 encodeurs ;
+* Un driver unique pour deux composants identiques,
+    * 1 platform device _probé_ deux fois, attention à la réentrance ;
+* Lecture d'un fichier par encodeur (/dev/encoder0 et /dev/encoder1).
 
-entity blink is
-	port (
-		i_clk : in std_logic;
-		i_sw : in std_logic_vector(1 downto 0);
-		o_leds : out std_logic_vector(7 downto 0)
-	);
-end entity blink;
+## Étape 2 : Contrôleur HDMI en stand-alone
 
-architecture rtl of blink is
-	constant counter_max : integer := 10000000;
-	signal rst_n : std_logic;
-	signal leds : std_logic_vector(7 downto 0) := x"01";
-begin
-	rst_n <= i_sw(0);
-	o_leds <= leds;
+* Configurer une pll à 74,25MHz,
+* Ajouter la configuration I2C,
+* Tester avec une mire x,y -> RGB.
 
-	process(i_clk, rst_n)
-		variable counter : integer range 0 to counter_max := 0;
-	begin
-		if rst_n = '0' then
-			counter := 0;
-			leds <= x"01";
-		elsif rising_edge(i_clk) then
-			if counter = counter_max then
-				leds(7 downto 1) <= leds(6 downto 0);
-				leds(0) <= leds(7);
-				counter := 0;
-			else
-				counter := counter + 1;
-			end if;
-		end if;
-	end process;
+## Étape 3 : IP Sprites
 
-end architecture rtl;
+* Chaque sprite est définie par ses coordonnées (2x16 bits), sa taille (2x16 bits) et sa couleur (24 bits),
+    * Pas de bitmap, juste un rectangle de couleur unie,
+    * Reserver 4 adresses pour 1 sprite pour simplifier le décodage ;
+* Jusqu'à 64 sprites (= 1KB d'espace adressable, 704B réel),
+    * Stocker dans des registres pour l'affichage,
+    * Penser à ajouter des registres de contrôle : on peut augmenter l'espace d'adressage,
+* Deux domaines d'horloge (50 MHz Avalon, horloge pixel) : 
+    * Penser à la synchronisation
+
+## Étape 4 : Le jeu
+
+* Boucle d'une frame : `read()` frame -> lire les deux encodeurs -> -> écrire les sprites,
+
+
+## Annexe : Attendre interruption en user
+
+* Le handler acquitte, incrémente un compteur et réveille la file d'attente,
+* `read()` dort (`wait_event_interruptible`) jusqu'à la prochaine frame et renvoie le numéro de frame,
+* Un `last_seen` **par descripteur ouvert** (struct allouée dans `open()`), sinon deux lecteurs se volent les frames,
+* Le premier `read()` après `open()` attend la frame _suivante_ ; deux `read()` ne rendent jamais la même frame,
+* Si le programme est trop lent, le numéro saute : on peut compter les frames manquées,
+* `O_NONBLOCK` → `-EAGAIN` ; `poll()` pour l'intégrer dans une boucle d'événements.
+
+### Côté driver
+
+```C
+struct game_dev {
+    void __iomem *regs;
+    wait_queue_head_t wq;
+    atomic_t frame;              // compteur de frames (incrémenté dans le handler)
+    struct miscdevice misc;
+};
+
+struct game_file {               // une par open()
+    struct game_dev *dev;
+    u32 last_seen;
+};
+
+static irqreturn_t frame_irq_handler(int irq, void *dev_id) {
+    struct game_dev *dev = dev_id;
+
+    iowrite32(1, dev->regs + REG_IRQ_ACK);   // acquitter, comme edgecapture au TP3
+    ioread32(dev->regs + REG_IRQ_ACK);       // relire : l'écriture est partie avant de quitter le handler (irq niveau)
+    atomic_inc(&dev->frame);
+    wake_up_interruptible(&dev->wq);         // autorisé en contexte d'interruption
+    return IRQ_HANDLED;
+}
+
+static int game_open(struct inode *i, struct file *f) {
+    struct game_dev *dev = container_of(f->private_data, struct game_dev, misc);
+    struct game_file *gf = kzalloc(sizeof(*gf), GFP_KERNEL);
+
+    if (!gf)
+        return -ENOMEM;
+    gf->dev = dev;
+    gf->last_seen = atomic_read(&dev->frame);   // le premier read() attend la frame suivante
+    f->private_data = gf;
+    return 0;
+}
+
+static int game_release(struct inode *i, struct file *f) {
+    kfree(f->private_data);
+    return 0;
+}
+
+static ssize_t game_read(struct file *f, char __user *buf, size_t len, loff_t *off) {
+    struct game_file *gf = f->private_data;
+    struct game_dev *dev = gf->dev;
+    u32 cur;
+
+    if (atomic_read(&dev->frame) == gf->last_seen) {
+        if (f->f_flags & O_NONBLOCK)
+            return -EAGAIN;
+        if (wait_event_interruptible(dev->wq, atomic_read(&dev->frame) != gf->last_seen))
+            return -ERESTARTSYS;             // Ctrl-C pendant l'attente
+    }
+    cur = atomic_read(&dev->frame);
+    gf->last_seen = cur;
+    return copy_to_user(buf, &cur, sizeof(cur)) ? -EFAULT : sizeof(cur);
+}
+
+static __poll_t game_poll(struct file *f, poll_table *wait) {
+    struct game_file *gf = f->private_data;
+    poll_wait(f, &gf->dev->wq, wait);
+    return (atomic_read(&gf->dev->frame) != gf->last_seen) ? EPOLLIN | EPOLLRDNORM : 0;
+}
 ```
 
-3. Fichier de contraintes `.qsf`
+### Côté user
 
-```tcl
-set_location_assignment PIN_V11 -to i_clk
-set_location_assignment PIN_AH16 -to i_sw[1]
-set_location_assignment PIN_AH17 -to i_sw[0]
-set_location_assignment PIN_AA23 -to o_leds[7]
-set_location_assignment PIN_Y16 -to o_leds[6]
-set_location_assignment PIN_AE26 -to o_leds[5]
-set_location_assignment PIN_AF26 -to o_leds[4]
-set_location_assignment PIN_V15 -to o_leds[3]
-set_location_assignment PIN_V16 -to o_leds[2]
-set_location_assignment PIN_AA24 -to o_leds[1]
-set_location_assignment PIN_W15 -to o_leds[0]
+```C
+uint32_t frame;
+while (running) {
+    read(fd, &frame, sizeof frame);   // dort jusqu'au prochain vsync
+    update_game();                    // balle, collisions, lecture des encodeurs
+    write_sprites();                  // pwrite() des sprites modifiés
+    commit();                         // écrire COMMIT : appliqué au blanking suivant
+}
 ```
 
-4. Compilez le projet comme d'habitude
-
-5. `File` > `Convert Programming Files`
-
-![generate a rbf](figures/generate_rbf.png)
-
-6. Copiez le fichier rbf sur la de10-nano
-
-```bash
-scp blink.rbf root@<ipaddress>:~
-```
-
-[https://github.com/zangman/de10-nano/blob/master/docs/Flash-FPGA-On-Boot-Up.md](https://github.com/zangman/de10-nano/blob/master/docs/Flash-FPGA-On-Boot-Up.md)
-
-7. Sur la de10-nano :
-
-```bash
-mount /dev/mmcblk0p1 /mnt
-cp blink.rbf /mnt/soc_system.rbf
-umount /mnt
-reboot
-```
-
-8. TADA!
-
-## Communication HPS/FPGA
-
-### Activer le bridge
-
-[https://github.com/zangman/de10-nano/blob/master/docs/Configuring-the-Device-Tree.md](https://github.com/zangman/de10-nano/blob/master/docs/Configuring-the-Device-Tree.md)
-
-Les device-tree ont bougés : `vim arch/arm/boot/dts/intel/socfpga/socfpga.dtsi`
-
-`make ARCH=arm my_custom.dtb` ne fonctionne pas. Il faut modifier `arch/arm/boot/dts/intel/socfpga/Makefile`.
-
-Puis `make ARCH=arm dtbs`
-
-Une LED blink dans le verilog, on pourra l'enlever
-
-### Écrire un driver
-
-[https://github.com/zangman/de10-nano/blob/master/docs/Write-Linux-Driver.md](https://github.com/zangman/de10-nano/blob/master/docs/Write-Linux-Driver.md)
-
-```make LOCALVERSION=zImage prepare``` dans `linux-socfpga`
-
-> TODO Tester sans LOCALVERSION=zImage (à enlever aussi dans la compilation du noyau)
-
-change prototype de `leds_remove` return void au lieu de int
-
-```echo -n -e '\xAA' > /dev/custom_leds```
-
-
-### Interruptions
-
-Objectif : Un compteur d'interruption simple en module noyau
-
-> **TODO** actuellement, `soc_system.dts` est généré par platform designer, et on intègre ce qui est généré dans les dts du noyau. C'est pas hyper satisfaisant.
-
-Ça marche. Qu'est-ce qu'un platform device ?
-
-Comment fonctionne probe ? 
-
-Comment rendre read/write blocant ? -> easy

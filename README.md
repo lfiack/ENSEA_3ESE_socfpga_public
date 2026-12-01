@@ -5,9 +5,9 @@ Cours, TD et TP SoCFPGA sur DE10
 
 Les TP de Linux/SoC-FPGA sont disponibles ci-dessous :
 * [tp1](tp/tp1.md)
-* [tp2](tp/tp1.md)
-* [tp3](tp/tp1.md)
-* [tp4](tp/tp1.md) (en construction)
+* [tp2](tp/tp2.md)
+* [tp3](tp/tp3.md)
+* [tp4](tp/tp4.md)
 
 ## Installation Debian VM
 
