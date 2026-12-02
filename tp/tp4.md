@@ -46,7 +46,7 @@
 * Boucle d'une frame : `read()` frame -> lire les deux encodeurs -> -> écrire les sprites,
 
 
-## Annexe : Attendre interruption en user
+## Annexe 1 : Attendre interruption en user
 
 * Le handler acquitte, incrémente un compteur et réveille la file d'attente,
 * `read()` dort (`wait_event_interruptible`) jusqu'à la prochaine frame et renvoie le numéro de frame,
@@ -132,3 +132,41 @@ while (running) {
 }
 ```
 
+## Annexe 2 : Contraintes carte TELECRAN
+
+J2 correspond à GPIO0
+J1 correspond à GPIO1
+
+### LEDs
+| Nom  | GPIO  | FPGA |
+| :--- |:-----:| ----:|
+| LED0 | J1:5  | AG28 |
+| LED1 | J1:7  | AE25 |
+| LED2 | J1:9  | AG26 |
+| LED3 | J1:13 | AG25 |
+| LED4 | J1:17 | AG23 |
+| LED5 | J1:21 | AH21 |
+| LED6 | J1:25 | AF22 |
+| LED7 | J1:27 | AG20 |
+| LED8 | J1:33 | AG18 |
+| LED9 | J1:37 | AG15 |
+
+### Encodeurs
+| Nom      | GPIO  | FPGA |
+| :------- |:-----:| ----:|
+| LEFT_PB  | J1:10 | AH27 |
+| LEFT_A   | J1:8  | AF27 |
+| LEFT_B   | J1:6  | AF28 |
+| RIGHT_PB | J2:40 | AA11 |
+| RIGHT_A  | J2:38 | AA26 |
+| RIGHT_B  | J2:39 | AA13 |
+
+### ADXL345
+| Nom  | GPIO  | FPGA |
+| :--- |:-----:| ----:|
+| INT1 | J2:33 | Y18  |
+| INT2 | J2:34 | Y17  |
+| nCS  | J2:32 | W14  |
+| SCL  | J2:37 | Y11  |
+| SDA  | J2:36 | AB26 |
+| SDO  | J2:35 | AB25 |
